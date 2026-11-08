@@ -1,0 +1,14 @@
+# 가상환경 (requirements.txt로 다시 설치)
+venv/
+.venv/
+
+# 파이썬 캐시
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+
+# 실행 결과물
+runs/
+*.mp4

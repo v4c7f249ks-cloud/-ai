@@ -1,0 +1,5 @@
+ultralytics>=8.3.0
+opencv-python==4.10.0.84  # Intel Mac(macOS 12)용 바이너리 휠 있는 버전
+numpy
+lap>=0.5.12
+# Orbbec Gemini E 뎁스: pip 패키지 불필요. orbbec_sdk/libOrbbecSDK.1.10.dylib (Orbbec SDK v1.10.5) + orbbec_depth.py 사용

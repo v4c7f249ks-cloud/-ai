@@ -1,0 +1,11 @@
+{
+    // Python 확장(오른쪽 위 ▶ 버튼, F5 디버그)이 쓸 인터프리터
+    "python.defaultInterpreterPath": "${workspaceFolder}/venv/bin/python",
+
+    // Code Runner(▷ Run Code, Ctrl+Option+N)가 쓸 명령
+    "code-runner.executorMap": {
+        "python": "\"$workspaceRoot/venv/bin/python\" -u"
+    },
+    "code-runner.runInTerminal": true,
+    "code-runner.fileDirectoryAsCwd": true
+}
