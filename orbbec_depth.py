@@ -9,8 +9,7 @@
 
     from orbbec_depth import OrbbecDepth
     with OrbbecDepth() as cam:
-        depth_mm = cam.latest()      # uint16 (360, 640), 단위 mm, 0 = 측정 불가 / 오래됐거나 아직 없으면 None
-        depth_mm, age_s = cam.latest_with_age(0.1)   # stale이어도 마지막 프레임 이후 경과 초는 돌려줌
+        depth_mm = cam.latest()      # uint16 (360, 640), 단위 mm, 0 = 측정 불가 / 아직 없으면 None
 """
 from __future__ import annotations
 
@@ -24,7 +23,6 @@ import numpy as np
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_LIB = os.path.join(_HERE, "orbbec_sdk", "libOrbbecSDK.1.10.dylib")
-DEFAULT_MAX_AGE_S = 0.5  # config를 import하지 않음(단독 실행 유지) → 호출 쪽(run.py)이 config 값을 넘김
 
 # ---- SDK v1.10.5 상수 (ObTypes.h / Property.h) ----
 OB_SENSOR_DEPTH = 3
@@ -142,14 +140,10 @@ class OrbbecDepth:
         lib("ob_set_logger_to_file", LOG_OFF, b"")  # 실행 폴더에 Log/ 생기지 않게
         self.ctx = self.pipe = self.cfg = None
         self._running = False
-        self._closed = False
-        self._started = False   # 파이프라인이 시작된 상태 (ob_pipeline_stop 호출 시 False로 되돌림)
         self._thread = None
-        self._lock = threading.Lock()      # 뎁스 데이터 보호
-        self._api_lock = threading.Lock()  # SDK 핸들 보호 (close와 ldp_triggered가 동시에 접근하지 않게)
-        self.last_error: str | None = None
+        self._lock = threading.Lock()
         self._depth = None
-        self._t = 0.0  # time.monotonic() 기준
+        self._t = 0.0
         self.frames = 0
         try:
             self.ctx = lib("ob_create_context")
@@ -181,19 +175,17 @@ class OrbbecDepth:
             finally:
                 lib("ob_delete_stream_profile_list", plist)
             lib("ob_pipeline_start_with_config", self.pipe, self.cfg)
-            self._started = True
             self._running = True
             p = lib("ob_pipeline_get_camera_param", self.pipe)
             ri = p.rgbIntrinsic
             # 컬러 카메라 내부 파라미터 (공장 캘리브레이션) — 크기 기반 거리 추정에도 사용
             self.color_intrinsic = (float(ri.fx), float(ri.fy), float(ri.cx), float(ri.cy),
                                     int(ri.width), int(ri.height)) if ri.width > 0 and ri.fx > 0 else None
-            t = threading.Thread(target=self._loop, name="orbbec-depth", daemon=True)
-            t.start()
-            self._thread = t
         except Exception:
             self.close()
             raise
+        self._thread = threading.Thread(target=self._loop, name="orbbec-depth", daemon=True)
+        self._thread.start()
 
     @property
     def color_hfov_deg(self):
@@ -202,43 +194,27 @@ class OrbbecDepth:
         fx, _, _, _, w, _ = self.color_intrinsic
         return math.degrees(2 * math.atan(w / 2 / fx))
 
-    def is_alive(self) -> bool:
-        """수신 스레드가 살아 있는지. 예외로 죽었으면 False (원인은 last_error)."""
-        return self._running and self._thread is not None and self._thread.is_alive()
-
     def ldp_triggered(self):
         """레이저 근접 보호(LDP) 작동 여부. True면 센서 앞이 아주 가까이 막혀서 레이저가 꺼짐 → 뎁스 전부 0.
-        확인 불가(닫힘 포함)면 None."""
-        with self._api_lock:
-            if self._closed or not self._running or self.pipe is None:
-                return None
-            lib = self.lib
+        확인 불가면 None."""
+        lib = self.lib
+        try:
+            dev = lib("ob_pipeline_get_device", self.pipe)
             try:
-                dev = lib("ob_pipeline_get_device", self.pipe)
-                try:
-                    if not lib("ob_device_is_property_supported", dev, OB_PROP_LDP_STATUS_BOOL, OB_PERMISSION_READ):
-                        return None
-                    return bool(lib("ob_device_get_bool_property", dev, OB_PROP_LDP_STATUS_BOOL))
-                finally:
-                    lib("ob_delete_device", dev)
-            except OrbbecError:
-                return None
+                if not lib("ob_device_is_property_supported", dev, OB_PROP_LDP_STATUS_BOOL, OB_PERMISSION_READ):
+                    return None
+                return bool(lib("ob_device_get_bool_property", dev, OB_PROP_LDP_STATUS_BOOL))
+            finally:
+                lib("ob_delete_device", dev)
+        except OrbbecError:
+            return None
 
     def _loop(self):
-        try:
-            self._receive()
-        except Exception as e:  # 예기치 못한 오류: 스레드가 조용히 죽지 않게 원인을 남김
-            self.last_error = f"{type(e).__name__}: {e}"
-        finally:
-            self._running = False
-
-    def _receive(self):
         lib = self.lib
         while self._running:
             try:
                 fs = lib("ob_pipeline_wait_for_frameset", self.pipe, 200)
-            except OrbbecError as e:
-                self.last_error = str(e)
+            except OrbbecError:
                 time.sleep(0.05)
                 continue
             if not fs:
@@ -251,72 +227,44 @@ class OrbbecDepth:
                         n = lib("ob_frame_data_size", df)
                         ptr = lib("ob_frame_data", df)
                         scale = lib("ob_depth_frame_get_value_scale", df)
-                        if w > 0 and h > 0 and ptr and n >= w * h * 2:
+                        if ptr and n >= w * h * 2:
                             d = np.ctypeslib.as_array(ct.cast(ptr, ct.POINTER(ct.c_uint16)), shape=(h, w)).copy()
                             if scale > 0 and abs(scale - 1.0) > 1e-6:
                                 d = np.clip(d.astype(np.float32) * scale, 0, 65535).astype(np.uint16)
                             with self._lock:
-                                self._depth, self._t = d, time.monotonic()
+                                self._depth, self._t = d, time.time()
                                 self.frames += 1
                     finally:
                         lib("ob_delete_frame", df)
             finally:
                 lib("ob_delete_frame", fs)
 
-    def latest_with_age(self, max_age_s: float | None = DEFAULT_MAX_AGE_S) -> tuple[np.ndarray | None, float | None]:
-        """(뎁스 또는 None, 마지막 프레임 이후 경과 초 또는 None).
-        stale이어도 age는 돌려줌. max_age_s=None이면 stale 필터 없음. 반환 배열은 공유되니 수정 금지."""
-        with self._lock:
-            if self._depth is None:
-                return None, None
-            age = time.monotonic() - self._t
-            if max_age_s is not None and age > max_age_s:
-                return None, age
-            return self._depth, age
-
-    def latest(self, max_age_s: float = DEFAULT_MAX_AGE_S):
+    def latest(self, max_age_s: float = 0.5):
         """가장 최근 뎁스(mm, uint16). 너무 오래됐거나 아직 없으면 None."""
-        return self.latest_with_age(max_age_s)[0]
-
-    def _stop_pipeline(self):
-        """파이프라인 중지 (_api_lock을 쥔 채 호출). 한 번만."""
-        pipe = getattr(self, "pipe", None)
-        if getattr(self, "_started", False) and pipe is not None:
-            self._started = False
-            try:
-                self.lib("ob_pipeline_stop", pipe)
-            except OrbbecError:
-                pass
+        with self._lock:
+            if self._depth is None or time.time() - self._t > max_age_s:
+                return None
+            return self._depth
 
     def close(self):
-        """멱등. 스레드 종료를 확인한 뒤에만 SDK 핸들을 해제 (해제된 핸들 접근 → segfault 방지)."""
-        with self._api_lock:
-            if self._closed:
-                return
-            self._closed = True
-            self._running = False
-            t = getattr(self, "_thread", None)
-        # _api_lock을 쥔 채 join하면 안 됨 (스레드/ldp_triggered와 교착)
-        if t is not None and t.ident is not None and t is not threading.current_thread():
-            t.join(2.0)
-            if t.is_alive():  # wait_for_frameset에서 막혀 있을 수 있음 → 중지로 풀어 보고 한 번 더 대기
-                with self._api_lock:
-                    self._stop_pipeline()
-                t.join(1.0)
-        with self._api_lock:
-            if t is not None and t.is_alive():
-                self.last_error = "뎁스 스레드가 종료되지 않아 SDK 핸들을 해제하지 않음(의도적 누수)"
-                return
-            self._stop_pipeline()
-            for name, attr in (("ob_delete_config", "cfg"), ("ob_delete_pipeline", "pipe"),
-                               ("ob_delete_context", "ctx")):
-                h = getattr(self, attr, None)
-                if h:
-                    try:
-                        self.lib(name, h)
-                    except OrbbecError:
-                        pass
-                    setattr(self, attr, None)
+        self._running = False
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None
+        lib = self.lib
+        if self.pipe is not None:
+            try:
+                lib("ob_pipeline_stop", self.pipe)
+            except OrbbecError:
+                pass
+        for name, attr in (("ob_delete_config", "cfg"), ("ob_delete_pipeline", "pipe"), ("ob_delete_context", "ctx")):
+            h = getattr(self, attr, None)
+            if h:
+                try:
+                    lib(name, h)
+                except OrbbecError:
+                    pass
+                setattr(self, attr, None)
 
     def __enter__(self):
         return self

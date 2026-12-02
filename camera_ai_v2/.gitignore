@@ -1,0 +1,6 @@
+# 실행 결과물
+runs/
+*.mp4
+*.timestamps.csv
+__pycache__/
+*.pyc
