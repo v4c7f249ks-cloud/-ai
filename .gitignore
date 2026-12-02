@@ -12,3 +12,4 @@ __pycache__/
 # 실행 결과물
 runs/
 *.mp4
+*.timestamps.csv
